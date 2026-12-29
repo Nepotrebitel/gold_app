@@ -1,0 +1,80 @@
+{
+  "roi": {
+    "left": 100,
+    "top": 100,
+    "width": 420,
+    "height": 760
+  },
+  "vision": {
+    "hsv_ranges": [
+      {
+        "lower": [5, 65, 90],
+        "upper": [50, 255, 255]
+      }
+    ],
+    "layer_offset_y_px": 72.0,
+    "min_block_area_px": 80,
+    "morph_open_px": 5,
+    "morph_close_px": 5,
+    "template_downscale": 0.5,
+    "small_block_fullres_px": 45,
+    "local_search_pad_px": 55,
+    "min_match_score": 0.55,
+    "motion_diff_thresh": 16,
+    "duplicate_frame_thresh": 0.6,
+    "settle_motion_ratio": 0.012,
+    "stuck_timeout_sec": 0.25,
+    "auto_adapt_color": true,
+    "tower_peak_suppress_radius_px": 12,
+    "max_tracking_jump_px": 14.0
+  },
+  "predictor": {
+    "latency_sec": 0.095,
+    "min_speed_px_s": 25.0,
+    "max_perp_error_px": 28.0,
+    "velocity_window": 20,
+    "max_subframe_wait_sec": 0.022,
+    "post_drop_cooldown_sec": 0.32,
+    "min_drop_wait_sec": 0.25,
+    "max_settle_wait_sec": 0.9,
+    "idle_autopause_sec": 4.0,
+    "slow_align_tolerance_px": 4.0,
+    "auto_tune_latency": true,
+    "auto_tune_gain": 0.25,
+    "auto_tune_max_step_ms": 2.5,
+    "ballistic_max_blind_sec": 0.14
+  },
+  "thumb_zone": {
+    "left": 220,
+    "top": 620,
+    "width": 180,
+    "height": 140
+  },
+  "humanizer": {
+    "enabled": true,
+    "coord_sigma_ratio": 0.18,
+    "drift_step_px": 1.6,
+    "drift_max_px": 18.0,
+    "hold_mean_sec": 0.075,
+    "hold_std_sec": 0.014,
+    "hold_min_sec": 0.042,
+    "hold_max_sec": 0.125,
+    "micro_drag_prob": 0.35,
+    "micro_drag_max_px": 2,
+    "timing_jitter_std_ms": 3.0,
+    "timing_jitter_cap_ms": 7.0,
+    "max_jitter_error_px": 1.4,
+    "scale_jitter_on_thin_blocks": true,
+    "thin_block_px": 55.0,
+    "skip_pass_prob": 0.05,
+    "skip_pass_min_interval": 8
+  },
+  "hotkeys": {
+    "toggle_pause": "f8",
+    "stop": "f9",
+    "latency_down": "f6",
+    "latency_up": "f7",
+    "save_config": "f5"
+  },
+  "target_fps": 120
+}
