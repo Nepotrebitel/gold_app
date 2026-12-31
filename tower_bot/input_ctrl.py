@@ -62,16 +62,22 @@ if sys.platform == "win32":
 
 
 class InputController:
-    """Low-latency cross-platform mouse tapper (Win32 SendInput on Windows, pynput elsewhere)."""
+    """Low-latency cross-platform mouse tapper (Win32 SendInput on Windows, Quartz CGEvent on macOS, pynput on Linux)."""
 
     def __init__(self, dry_run: bool = False) -> None:
         self.dry_run = dry_run
         self._pynput_mouse = None
-        if not dry_run and sys.platform != "win32":
-            from pynput.mouse import Button, Controller
+        self._mac_mouse = None
+        if not dry_run:
+            if sys.platform == "darwin":
+                from .macos import MacOSMouseController
 
-            self._pynput_mouse = Controller()
-            self._pynput_left = Button.left
+                self._mac_mouse = MacOSMouseController()
+            elif sys.platform != "win32":
+                from pynput.mouse import Button, Controller
+
+                self._pynput_mouse = Controller()
+                self._pynput_left = Button.left
 
     def _win32_send_mouse(self, dx: int, dy: int, flags: int) -> None:
         inp = _INPUT(
@@ -91,11 +97,26 @@ class InputController:
 
     def tap(self, action: TapAction, pre_delay_sec: float = 0.0) -> None:
         """Execute a humanized press-hold-(optional micro-drag)-release."""
+        if self.dry_run:
+            if pre_delay_sec > 0.0:
+                precise_sleep(pre_delay_sec)
+            return
+
+        if sys.platform == "darwin":
+            assert self._mac_mouse is not None
+            self._mac_mouse.tap(
+                x=action.x,
+                y=action.y,
+                hold_sec=action.hold_sec,
+                drag_dx=action.drag_dx,
+                drag_dy=action.drag_dy,
+                pre_delay_sec=pre_delay_sec,
+                sleep_fn=precise_sleep,
+            )
+            return
+
         if pre_delay_sec > 0.0:
             precise_sleep(pre_delay_sec)
-
-        if self.dry_run:
-            return
 
         if sys.platform == "win32":
             nx, ny = self._win32_abs_coords(action.x, action.y)

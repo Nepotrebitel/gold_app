@@ -20,7 +20,8 @@ class ScreenCapture:
     """High-FPS ROI screen capture backed by mss."""
 
     def __init__(self, roi: ROIConfig) -> None:
-        self._sct = mss.mss()
+        mss_cls = getattr(mss, "MSS", mss.mss)
+        self._sct = mss_cls()
         self._monitor = {
             "left": int(roi.left),
             "top": int(roi.top),

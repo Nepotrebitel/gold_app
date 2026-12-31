@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 from datetime import datetime
+import sys
 import threading
 import time
 from pathlib import Path
@@ -78,6 +79,45 @@ class TowerBot:
                 self._csv_file = None
                 self._csv_writer = None
 
+    def _focus_target_window_macos(self) -> None:
+        if sys.platform != "darwin" or self.dry_run:
+            return
+        from .macos import focus_window_at
+
+        tz = self.config.thumb_zone
+        cx = int(tz.left + tz.width * 0.5)
+        cy = int(tz.top + tz.height * 0.5)
+        owner = focus_window_at(cx, cy)
+        if owner:
+            print(f"[macOS] Focused target window under thumb_zone: '{owner}'")
+
+    def _toggle_pause(self) -> None:
+        self._paused = not self._paused
+        if not self._paused:
+            self.predictor.reset()
+            self.vision.reset_all()
+            self._awaiting_landing_feedback = False
+            self._last_tap_info = None
+            self._last_tap_frame = None
+            self._last_moving_seen_ts = time.perf_counter()
+            self._focus_target_window_macos()
+        status = "PAUSED" if self._paused else "RUNNING"
+        print(f"[BOT] {status}")
+
+    def _adjust_latency(self, delta_sec: float) -> None:
+        self.config.predictor.latency_sec = max(
+            0.0, min(0.35, self.config.predictor.latency_sec + delta_sec)
+        )
+        print(f"[LATENCY] -> {self.config.predictor.latency_sec * 1000:.0f} ms")
+
+    def _save_config(self) -> None:
+        if self.config_path is not None:
+            self.config.save(self.config_path)
+            print(
+                f"[CONFIG] Saved latency={self.config.predictor.latency_sec * 1000:.0f} ms "
+                f"to {self.config_path}"
+            )
+
     def _start_hotkeys(self) -> None:
         pause_key = self.config.hotkeys.toggle_pause.lower()
         stop_key = self.config.hotkeys.stop.lower()
@@ -97,36 +137,16 @@ class TowerBot:
         def on_press(key: keyboard.Key | keyboard.KeyCode | None) -> None:
             name = _key_name(key)
             if name == pause_key:
-                self._paused = not self._paused
-                if not self._paused:
-                    self.predictor.reset()
-                    self.vision.reset_all()
-                    self._awaiting_landing_feedback = False
-                    self._last_tap_info = None
-                    self._last_tap_frame = None
-                    self._last_moving_seen_ts = time.perf_counter()
-                status = "PAUSED" if self._paused else "RUNNING"
-                print(f"[BOT] {status}")
+                self._toggle_pause()
             elif name == stop_key:
                 print("[BOT] Stopping...")
                 self._stop_event.set()
             elif name == lat_down_key:
-                self.config.predictor.latency_sec = max(
-                    0.0, self.config.predictor.latency_sec - 0.005
-                )
-                print(f"[LATENCY] -> {self.config.predictor.latency_sec * 1000:.0f} ms")
+                self._adjust_latency(-0.005)
             elif name == lat_up_key:
-                self.config.predictor.latency_sec = min(
-                    0.35, self.config.predictor.latency_sec + 0.005
-                )
-                print(f"[LATENCY] -> {self.config.predictor.latency_sec * 1000:.0f} ms")
+                self._adjust_latency(+0.005)
             elif name == save_key:
-                if self.config_path is not None:
-                    self.config.save(self.config_path)
-                    print(
-                        f"[CONFIG] Saved latency={self.config.predictor.latency_sec * 1000:.0f} ms "
-                        f"to {self.config_path}"
-                    )
+                self._save_config()
 
         self._listener = keyboard.Listener(on_press=on_press)
         self._listener.daemon = True
@@ -218,11 +238,19 @@ class TowerBot:
                     cv2.imwrite(str(self._record_dir / f"floor_{floor_num:03d}_land.png"), land_frame_bgr)
 
     def run(self) -> None:
+        if sys.platform == "darwin":
+            from .macos import check_macos_permissions, print_macos_permission_warnings
+
+            perms = check_macos_permissions()
+            print_macos_permission_warnings(perms)
+            self._focus_target_window_macos()
+
         self._start_hotkeys()
         self._init_recorder()
         min_frame_dt = 1.0 / max(1, self.config.target_fps)
         last_debug_draw = 0.0
-        debug_interval = 0.04
+        debug_interval = 0.08 if sys.platform == "darwin" else 0.04
+        debug_window_shown = False
         last_scan: VisionScanResult | None = None
         last_vel_xy: tuple[float, float] | None = None
         last_t_hit: float | None = None
@@ -277,6 +305,12 @@ class TowerBot:
                             last_state = decision.state
                             last_vel_xy = None
                             last_t_hit = None
+                            last_scan = VisionScanResult(
+                                moving=None,
+                                tower=self.vision._tower,
+                                target=self.vision._target,
+                                mode=decision.state,
+                            )
                             self._last_moving_seen_ts = now_ts
                             if decision.cooldown_finished:
                                 self.vision.reset_level()
@@ -362,10 +396,22 @@ class TowerBot:
                             state=last_state,
                             latency_ms=self.config.predictor.latency_sec * 1000.0,
                         )
-                        cv2.imshow("TowerBot Debug (Q=stop, F5=save, F6/F7=latency)", overlay)
-                        if (cv2.waitKey(1) & 0xFF) in (ord("q"), 27):
+                        cv2.imshow("TowerBot Debug (Q=stop, P=pause, -/+=lat, S=save)", overlay)
+                        key = cv2.waitKey(1) & 0xFF
+                        if not debug_window_shown:
+                            debug_window_shown = True
+                            self._focus_target_window_macos()
+                        if key in (ord("q"), ord("Q"), 27):
                             self._stop_event.set()
                             break
+                        elif key in (ord("p"), ord("P")):
+                            self._toggle_pause()
+                        elif key in (ord("-"), ord("_")):
+                            self._adjust_latency(-0.005)
+                        elif key in (ord("="), ord("+")):
+                            self._adjust_latency(+0.005)
+                        elif key in (ord("s"), ord("S")):
+                            self._save_config()
 
                     elapsed = time.perf_counter() - loop_start
                     if elapsed < min_frame_dt:

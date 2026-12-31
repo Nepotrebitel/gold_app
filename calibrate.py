@@ -7,8 +7,8 @@ import cv2
 import mss
 import numpy as np
 
-from tower_bot.config import BotConfig, HSVRange, ROIConfig, ThumbZoneConfig
-from tower_bot.vision import IsometricTowerVision
+from gold_app.tower_bot.config import BotConfig, HSVRange, ROIConfig, ThumbZoneConfig
+from gold_app.tower_bot.vision import IsometricTowerVision
 
 
 def _grab_screen(monitor_index: int = 1) -> tuple[np.ndarray, dict[str, int]]:

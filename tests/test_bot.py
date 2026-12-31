@@ -1043,3 +1043,64 @@ def test_moving_interior_never_becomes_tower_top() -> None:
             # Tower MUST never be the moving cake at x~235!
             assert abs(r.tower.center_x - tower_xy[0]) <= 8.0
             assert r.tower.center_y > r.moving.center_y
+
+
+def test_macos_mouse_controller_explicit_coords_and_click_state() -> None:
+    """Verify MacOSMouseController sends explicit (x, y) and kCGMouseEventClickState=1."""
+    from tower_bot.macos import MacOSMouseController
+
+    events: list[dict] = []
+    sleeps: list[float] = []
+
+    class FakeQuartz:
+        kCGEventSourceStateHIDSystemState = 1
+        kCGHIDEventTap = 0
+        kCGEventMouseMoved = 5
+        kCGEventLeftMouseDown = 1
+        kCGEventLeftMouseDragged = 6
+        kCGEventLeftMouseUp = 2
+        kCGMouseButtonLeft = 0
+        kCGMouseEventClickState = 100
+
+        @staticmethod
+        def CGEventSourceCreate(state: int) -> str:
+            return f"src:{state}"
+
+        @staticmethod
+        def CGEventCreateMouseEvent(src: object, ev_type: int, pos: tuple[float, float], btn: int) -> dict:
+            return {"src": src, "type": ev_type, "pos": pos, "btn": btn, "fields": {}}
+
+        @staticmethod
+        def CGEventSetIntegerValueField(ev: dict, field: int, val: int) -> None:
+            ev["fields"][field] = val
+
+        @staticmethod
+        def CGEventPost(tap: int, ev: dict) -> None:
+            events.append({"tap": tap, **ev})
+
+    ctrl = MacOSMouseController.__new__(MacOSMouseController)
+    ctrl._q = FakeQuartz
+    ctrl._move_settle_sec = 0.002
+    ctrl._source = FakeQuartz.CGEventSourceCreate(1)
+
+    ctrl.tap(
+        x=950,
+        y=790,
+        hold_sec=0.080,
+        drag_dx=2,
+        drag_dy=-1,
+        pre_delay_sec=0.010,
+        sleep_fn=lambda s: sleeps.append(s),
+    )
+
+    assert [e["type"] for e in events] == [5, 1, 6, 2]
+    assert events[0]["pos"] == (950.0, 790.0)
+    assert events[1]["pos"] == (950.0, 790.0)
+    assert events[1]["fields"][FakeQuartz.kCGMouseEventClickState] == 1
+    assert events[2]["pos"] == (952.0, 789.0)
+    assert events[2]["fields"][FakeQuartz.kCGMouseEventClickState] == 1
+    assert events[3]["pos"] == (952.0, 789.0)
+    assert events[3]["fields"][FakeQuartz.kCGMouseEventClickState] == 1
+    # Pre-delay (10ms) split into 8ms before move + 2ms settle -> 0ms extra latency
+    assert abs(sum(sleeps[:2]) - 0.010) < 1e-6
+    assert abs(sum(sleeps[2:]) - 0.080) < 1e-6
