@@ -51,12 +51,27 @@ class DropPredictor:
         self._max_settle_until: float = 0.0
         self._profile: PassProfile = self.humanizer.sample_pass_profile()
         self._approaching_for_skip: bool = False
+        self._expected_speed: float | None = None
+        self._err_sign_streak: int = 0
+        self._last_err_sign: int = 0
         self.drops_count: int = 0
         self.skips_count: int = 0
 
     @property
     def state(self) -> str:
         return self._state
+
+    @property
+    def sample_count(self) -> int:
+        return len(self._samples)
+
+    @property
+    def expected_speed(self) -> float | None:
+        return self._expected_speed
+
+    @property
+    def err_streak(self) -> int:
+        return self._err_sign_streak * self._last_err_sign
 
     def predict_next_center(self, now_ts: float) -> tuple[float, float] | None:
         """Extrapolate current moving block center for faster local template search."""
@@ -88,6 +103,9 @@ class DropPredictor:
         self._cooldown_until = 0.0
         self._max_settle_until = 0.0
         self._approaching_for_skip = False
+        self._expected_speed = None
+        self._err_sign_streak = 0
+        self._last_err_sign = 0
         self._profile = self.humanizer.sample_pass_profile()
 
     def notify_dropped(
@@ -110,6 +128,11 @@ class DropPredictor:
             if vx is not None
             else (self._last_vel[0] if self._last_vel is not None else None)
         )
+        if speed_px_s is not None and speed_px_s >= self.cfg.min_speed_px_s:
+            if self._expected_speed is None:
+                self._expected_speed = float(speed_px_s)
+            else:
+                self._expected_speed = 0.75 * self._expected_speed + 0.25 * float(speed_px_s)
         self._state = "COOLDOWN"
         self._min_wait_until = timestamp + self.cfg.min_drop_wait_sec
         self._cooldown_until = timestamp + self.cfg.post_drop_cooldown_sec
@@ -143,11 +166,32 @@ class DropPredictor:
         adjusted = False
 
         if self.cfg.auto_tune_latency and 0.8 < abs(err_px) < 20.0:
-            max_step = max(0.1, self.cfg.auto_tune_max_step_ms)
-            step_ms = max(-max_step, min(max_step, self.cfg.auto_tune_gain * err_ms))
-            new_lat_ms = max(50.0, min(160.0, old_lat_ms + step_ms))
+            err_sign = 1 if err_ms > 0.0 else -1
+            # Only count real cuts (>= 3.2px, outside Perfect-Snap window) toward fast streak jumps
+            if abs(err_px) >= 3.2 and err_sign == self._last_err_sign:
+                self._err_sign_streak += 1
+            elif abs(err_px) >= 3.2:
+                self._err_sign_streak = 1
+                self._last_err_sign = err_sign
+            else:
+                self._err_sign_streak = 0
+                self._last_err_sign = 0
+
+            # Accelerate latency convergence on 2+ consecutive cuts OR large initial mismatch (floors 1-3)
+            if self._err_sign_streak >= 2 or (self.drops_count <= 3 and abs(err_px) >= 4.0):
+                gain = max(self.cfg.auto_tune_gain, 0.35)
+                max_step = max(self.cfg.auto_tune_max_step_ms, 5.0)
+            else:
+                gain = self.cfg.auto_tune_gain
+                max_step = max(0.1, self.cfg.auto_tune_max_step_ms)
+
+            step_ms = max(-max_step, min(max_step, gain * err_ms))
+            new_lat_ms = max(40.0, min(180.0, old_lat_ms + step_ms))
             self.cfg.latency_sec = new_lat_ms / 1000.0
             adjusted = abs(new_lat_ms - old_lat_ms) > 1e-6
+        elif abs(err_px) <= 0.8:
+            self._err_sign_streak = 0
+            self._last_err_sign = 0
 
         return LandingFeedback(
             err_px=err_px,
@@ -261,6 +305,18 @@ class DropPredictor:
                 speed_px_s=speed,
                 state="OFF_AXIS",
             )
+
+        # Reject bogus turnaround/edge velocity estimates (speed never drops sharply between floors)
+        if self._expected_speed is not None and self._expected_speed >= self.cfg.min_speed_px_s:
+            min_ratio = 0.88 if self.drops_count >= 3 else 0.72
+            max_ratio = 1.22 if self.drops_count >= 3 else 1.45
+            if speed < min_ratio * self._expected_speed or speed > max_ratio * self._expected_speed:
+                return PredictionDecision(
+                    should_tap=False,
+                    velocity_xy=vel,
+                    speed_px_s=speed,
+                    state="BAD_SPEED",
+                )
 
         # Exact isometric X-trigger: vertical layer_offset_y_px never affects horizontal alignment!
         t_hit_capture = rx / vx

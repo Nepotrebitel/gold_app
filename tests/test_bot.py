@@ -1104,3 +1104,105 @@ def test_macos_mouse_controller_explicit_coords_and_click_state() -> None:
     # Pre-delay (10ms) split into 8ms before move + 2ms settle -> 0ms extra latency
     assert abs(sum(sleeps[:2]) - 0.010) < 1e-6
     assert abs(sum(sleeps[2:]) - 0.080) < 1e-6
+
+
+def test_edge_clipped_spawning_cake_never_becomes_tower_top() -> None:
+    """Reproduce 220424 floor 1: a cake clipped at the right ROI edge must never beat the real tower."""
+    vcfg = VisionConfig(
+        hsv_ranges=[HSVRange(lower=[24, 45, 195], upper=[45, 170, 255])],
+        layer_offset_y_px=51.5,
+        min_block_area_px=80,
+    )
+    vision = IsometricTowerVision(vcfg)
+    # Establish persistent anchor at real tower center x=225
+    vision._persistent_tower_anchor = (225.0, 510.0)
+
+    def render(mx: float, my: float) -> np.ndarray:
+        frame = np.full((640, 450, 3), (185, 135, 115), dtype=np.uint8)
+        # Real tower centered at x=225, y=510
+        _draw_isometric_cake(frame, 225.0, 510.0, 50, 24, thickness=24)
+        # Stationary/spawning cake clipped at right ROI border (x=415 + 50 > 450)
+        _draw_isometric_cake(frame, 415.0, 390.0, 50, 24, thickness=24)
+        # Moving cake/fragment
+        _draw_isometric_cake(frame, mx, my, 46, 22, thickness=20)
+        return frame
+
+    vision.scan(render(110.0, 420.0), timestamp=0.00)
+    r = vision.scan(render(118.0, 424.0), timestamp=0.02)
+    assert r.mode == "SEPARATED" and r.tower is not None
+    assert abs(r.tower.center_x - 225.0) <= 5.0, f"Locked edge cake x={r.tower.center_x:.1f} instead of 225"
+
+
+def test_predictor_rejects_bogus_speed_drop_at_high_floor() -> None:
+    """Reproduce floor 66: when expected speed is ~235 px/s, a bogus 29 px/s turnaround estimate must NOT tap."""
+    pcfg = PredictorConfig(latency_sec=0.10, min_speed_px_s=25.0, velocity_window=12)
+    hum = Humanizer(ThumbZoneConfig(0, 0, 100, 100), HumanizerConfig(enabled=False))
+    pred = DropPredictor(pcfg, hum)
+
+    # Record a confirmed drop at 235 px/s
+    pred.notify_dropped(0.0, speed_px_s=235.0)
+    pred.update(0.40, None, None, now_ts=0.40)  # finish cooldown
+
+    target = (200.0, 260.0)
+    # Feed 4 frames moving at bogus ~30 px/s right into the trigger zone
+    dec = None
+    for i in range(4):
+        t = 0.50 + i * 0.02
+        mx = 195.0 + i * 0.6  # vx = 30 px/s
+        my = 257.0 + i * 0.3
+        blk = Block2D(center_x=mx, center_y=my, bbox=(int(mx - 15), int(my - 10), 30, 20), area=400)
+        dec = pred.update(t, blk, target, now_ts=t)
+        assert not dec.should_tap, "Must never fire on bogus 30 px/s when expected speed is 235 px/s"
+    assert dec is not None and dec.state == "BAD_SPEED"
+
+
+def test_streak_aware_latency_converges_fast_on_drift() -> None:
+    """When real latency shifts by +35ms mid-run, streak-aware auto-tune catches up within 5 floors."""
+    pcfg = PredictorConfig(
+        latency_sec=0.090,
+        auto_tune_latency=True,
+        auto_tune_gain=0.15,
+        auto_tune_max_step_ms=2.5,
+    )
+    hum = Humanizer(ThumbZoneConfig(0, 0, 100, 100), HumanizerConfig(enabled=False))
+    pred = DropPredictor(pcfg, hum)
+
+    true_lat_ms = 125.0
+    vx = 180.0
+    for _ in range(6):
+        pred.notify_dropped(0.0, speed_px_s=190.0, tower_x=200.0, vx=vx)
+        err_ms = true_lat_ms - pcfg.latency_sec * 1000.0
+        overhang_px = vx * (err_ms / 1000.0)
+        new_tower_x = 200.0 + 0.5 * overhang_px
+        fb = pred.report_landing_feedback(new_tower_x)
+        assert fb is not None
+
+    remaining_err_px = vx * abs(pcfg.latency_sec * 1000.0 - true_lat_ms) / 1000.0
+    assert remaining_err_px <= 2.5, (
+        f"Expected convergence inside Perfect-Snap window (<=2.5px), got {remaining_err_px:.2f}px "
+        f"(lat={pcfg.latency_sec * 1000:.1f}ms vs {true_lat_ms}ms)"
+    )
+
+
+def test_eroded_static_mask_upgrades_to_full_tower_component() -> None:
+    """Reproduce floor 10: even if motion_mask erodes tower edges, locked tower keeps full width."""
+    vcfg = VisionConfig(
+        hsv_ranges=[HSVRange(lower=[24, 45, 195], upper=[45, 170, 255])],
+        layer_offset_y_px=51.5,
+        min_block_area_px=80,
+    )
+    vision = IsometricTowerVision(vcfg)
+
+    def render(mx: float, my: float, ty_jitter: float = 0.0) -> np.ndarray:
+        frame = np.full((600, 450, 3), (185, 135, 115), dtype=np.uint8)
+        _draw_isometric_cake(frame, 225.0, 460.0 + ty_jitter, 95, 42, thickness=26)
+        _draw_isometric_cake(frame, mx, my, 95, 42, thickness=26)
+        return frame
+
+    # Frame 1: slight 0.8px residual camera settle shifts tower edges into motion_mask
+    vision.scan(render(105.0, 360.0, ty_jitter=0.8), timestamp=0.00)
+    # Frame 2: tower settles, moving cake flies right
+    r = vision.scan(render(115.0, 365.0, ty_jitter=0.0), timestamp=0.02)
+    assert r.mode == "SEPARATED" and r.tower is not None
+    assert r.tower.width >= 170, f"Tower width eroded to {r.tower.width}px instead of ~190px"
+    assert abs(r.tower.center_x - 225.0) <= 3.0

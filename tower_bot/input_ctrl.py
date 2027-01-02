@@ -13,7 +13,9 @@ def precise_sleep(seconds: float) -> None:
     if seconds <= 0.0:
         return
     target = time.perf_counter() + seconds
-    coarse = seconds - 0.0025
+    # macOS timer coalescing can wake 3-5ms late; keep a wider spin-wait margin on darwin
+    spin_margin = 0.006 if sys.platform == "darwin" else 0.0025
+    coarse = seconds - spin_margin
     if coarse > 0.0:
         time.sleep(coarse)
     while time.perf_counter() < target:

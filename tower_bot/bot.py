@@ -65,7 +65,11 @@ class TowerBot:
         self._csv_file = csv_path.open("w", newline="", encoding="utf-8")
         self._csv_writer = csv.writer(self._csv_file)
         self._csv_writer.writerow(
-            ["floor", "mode", "vx", "speed", "delay_ms", "lat_ms", "err_px", "err_ms"]
+            [
+                "floor", "mode", "dir", "vx", "speed", "exp_v", "samples",
+                "score", "fps", "cv_ms", "delay_ms", "lat_ms", "err_px",
+                "err_ms", "true_lat_ms", "tower_w",
+            ]
         )
         self._csv_file.flush()
         print(f"[REC] Recording telemetry to {self._record_dir}")
@@ -159,8 +163,11 @@ class TowerBot:
         frame_ts: float,
         now_ts: float,
         frame_bgr: np.ndarray | None = None,
+        fps: float = 0.0,
     ) -> None:
         tap = self.humanizer.sample_tap()
+        n_samples = self.predictor.sample_count
+        exp_v = self.predictor.expected_speed or 0.0
         self.input_ctrl.tap(tap, pre_delay_sec=decision.delay_sec)
         drop_ts = time.perf_counter()
         next_sz = scan.moving.equiv_size if (scan and scan.moving) else None
@@ -174,30 +181,38 @@ class TowerBot:
         tag = "DRY-TAP" if self.dry_run else "TAP"
         spd = decision.speed_px_s or 0.0
         vx = decision.velocity_xy[0] if decision.velocity_xy else 0.0
+        dir_ch = "R" if vx >= 0.0 else "L"
         age_ms = (now_ts - frame_ts) * 1000.0
         mode = scan.mode if scan else "DUP"
+        score = scan.moving.score if (scan and scan.moving) else 0.0
         lat_ms = self.config.predictor.latency_sec * 1000.0
         self._last_tap_info = {
             "floor": self.predictor.drops_count,
             "mode": mode,
+            "dir": dir_ch,
             "vx": vx,
             "speed": spd,
+            "exp_v": exp_v,
+            "samples": n_samples,
+            "score": score,
+            "fps": fps,
+            "cv_ms": age_ms,
             "delay_ms": decision.delay_sec * 1000.0,
             "lat_ms": lat_ms,
         }
         self._last_tap_frame = frame_bgr.copy() if (self.record and frame_bgr is not None) else None
         print(
             f"[{tag} #{self.predictor.drops_count}] "
-            f"mode={mode} pos=({tap.x},{tap.y}) "
-            f"hold={tap.hold_sec*1000:.0f}ms "
-            f"|v|={spd:.0f}px/s cv={age_ms:.1f}ms "
-            f"delay={decision.delay_sec*1000:.1f}ms "
-            f"lat={lat_ms:.1f}ms"
+            f"mode={mode} dir={dir_ch} n={n_samples} s={score:.2f} "
+            f"|v|={spd:.0f}({exp_v:.0f})px/s fps={fps:.0f} "
+            f"cv={age_ms:.1f}ms delay={decision.delay_sec*1000:.1f}ms "
+            f"lat={lat_ms:.1f}ms hold={tap.hold_sec*1000:.0f}ms"
         )
 
     def _handle_landing_feedback(
         self,
         new_tower_x: float,
+        new_tower_w: int = 0,
         land_frame_bgr: np.ndarray | None = None,
     ) -> None:
         self._awaiting_landing_feedback = False
@@ -211,9 +226,12 @@ class TowerBot:
 
         floor_num = info["floor"] if info else self.predictor.drops_count
         direction = "LATE" if fb.err_px >= 0.0 else "EARLY"
+        snap_tag = "SNAP" if abs(fb.err_px) <= 1.2 else "CUT"
+        true_lat_ms = fb.old_latency_ms + fb.err_ms
         print(
-            f"[LAND #{floor_num}] err={fb.err_px:+.1f}px "
-            f"({direction} {fb.err_ms:+.1f}ms) -> lat={fb.new_latency_ms:.1f}ms"
+            f"[LAND #{floor_num}] {snap_tag} err={fb.err_px:+.1f}px "
+            f"({direction} {fb.err_ms:+.1f}ms, true_lat≈{true_lat_ms:.0f}ms) "
+            f"w={new_tower_w}px streak={self.predictor.err_streak:+d} -> lat={fb.new_latency_ms:.1f}ms"
         )
 
         if self._csv_writer is not None and info is not None:
@@ -221,12 +239,20 @@ class TowerBot:
                 [
                     floor_num,
                     info["mode"],
+                    info["dir"],
                     f"{info['vx']:.1f}",
                     f"{info['speed']:.1f}",
+                    f"{info['exp_v']:.1f}",
+                    info["samples"],
+                    f"{info['score']:.2f}",
+                    f"{info['fps']:.1f}",
+                    f"{info['cv_ms']:.1f}",
                     f"{info['delay_ms']:.2f}",
                     f"{info['lat_ms']:.1f}",
                     f"{fb.err_px:.2f}",
                     f"{fb.err_ms:.2f}",
+                    f"{true_lat_ms:.1f}",
+                    new_tower_w,
                 ]
             )
             self._csv_file.flush()
@@ -291,7 +317,7 @@ class TowerBot:
                             last_t_hit = decision.t_hit_sec
                             if decision.should_tap:
                                 self._execute_tap(
-                                    decision, last_scan, frame.timestamp, now_ts, frame.image_bgr
+                                    decision, last_scan, frame.timestamp, now_ts, frame.image_bgr, fps=cap.fps
                                 )
                         elif self.predictor.state in ("COOLDOWN", "SETTLING"):
                             settled = self.vision.is_camera_settled(frame.image_bgr)
@@ -342,7 +368,9 @@ class TowerBot:
                                     and scan.tower is not None
                                 ):
                                     self._handle_landing_feedback(
-                                        scan.tower.center_x, frame.image_bgr
+                                        scan.tower.center_x,
+                                        new_tower_w=scan.tower.width,
+                                        land_frame_bgr=frame.image_bgr,
                                     )
 
                                 if scan.moving is not None:
@@ -366,7 +394,7 @@ class TowerBot:
 
                                 if decision.should_tap:
                                     self._execute_tap(
-                                        decision, scan, frame.timestamp, now_ts, frame.image_bgr
+                                        decision, scan, frame.timestamp, now_ts, frame.image_bgr, fps=cap.fps
                                     )
 
                         # Idle Auto-Pause (Game Over / menu / ad protection)
